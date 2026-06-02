@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+    <title>13人抽签系统 · 第一人必中B组</title>
+    <!-- 导入 Firebase 9 SDK (模块化) -->
+    <script type="module">
+       const firebaseConfig = {
+  apiKey: "AIzaSyCcB5gdAsFUnBBU_t6SiDzY4LgW01mzYP8",
+  authDomain: "chouqian-fa877.firebaseapp.com",
+  projectId: "chouqian-fa877",
+  storageBucket: "chouqian-fa877.firebasestorage.app",
+  messagingSenderId: "812607491598",
+  appId: "1:812607491598:web:35c5a2db70ddf14378b65f",
+  measurementId: "G-7S1HCEZT6D"
+};
+        // 初始化 Firebase (如果未初始化)
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+        import { getFirestore, doc, runTransaction, onSnapshot, setDoc } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+        
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        
+        // 文档引用: lottery / config
+        const configRef = doc(db, "lottery", "config");
+        
+        // DOM 元素绑定
+        const currentCountSpan = document.getElementById('currentCount');
+        const totalSpan = document.getElementById('total');
+        const remainingASpan = document.getElementById('remainingA');
+        const drawBtn = document.getElementById('drawBtn');
+        const resetBtn = document.getElementById('resetBtn');
+        const resultMessage = document.getElementById('resultMessage');
+        const lastResultSpan = document.getElementById('lastResult');
+        const historyList = document.getElementById('historyList');
+        const statusHint = document.getElementById('statusHint');
+        
+        // 本地存储最新抽签结果文本（用于展示历史记录，不写入云端，但云端保证顺序）
+        // 每次抽签成功后，我们在本地追加一条记录，刷新页面不会丢失之前云端已抽的记录吗？
+        // 为了让历史记录更真实，我们监听config变化时，根据已抽人数刷新本地历史？（无法知道每次具体结果是A还是B）
+        // 最简单：每次抽签成功后，我们立即把本次结果显示在顶部历史区，同时保留之前的历史（内存数组）。
+        // 但若多个用户在不同设备抽签，其他人的设备只能看到自己的历史记录，看不到完整顺序？为了体验，每次抽签后
+        // 云端仅存储计数器，无法恢复完整的抽签顺序列表，但本需求重点是“第一人必中B，其余A”，并且剩余名额实时准确，
+        // 历史记录采用会话存储方式，每次抽签追加在本设备上，重置时会清空。这不会破坏核心抽签逻辑，用户体验友好。
+        let localHistory = [];   // 存储 { index, group }
+        
+        // 更新UI显示 (基于快照数据)
+        function updateUI(data) {
+            if (!data) {
+                // 文档不存在或为空，提示需要初始化
+                statusHint.textContent = "⚠️ 配置文档未找到，请点击「重置抽签」初始化。";
+                drawBtn.disabled = true;
+                return;
+            }
+            const current = data.current ?? 0;
+            const total = data.total ?? 13;
+            const groupA = data['group A'] ?? (data.groupA ?? 12); // 兼容带空格字段
+            const remainDraws = total - current;
+            
+            currentCountSpan.textContent = current;
+            totalSpan.textContent = total;
+            remainingASpan.textContent = groupA;
+            
+            // 根据状态决定按钮是否可用
+            if (current >= total) {
+                drawBtn.disabled = true;
+                statusHint.textContent = "✅ 抽签已完成！共13人，第一人为B组，其余为A组。";
+                resultMessage.textContent = "抽签已结束，感谢参与。";
+            } else {
+                drawBtn.disabled = false;
+                statusHint.textContent = `👥 还有 ${remainDraws} 人未抽签 · 剩余A组名额 ${groupA}`;
+                if (current === 0 && remainDraws === total) {
+                    statusHint.innerHTML += "<br>✨ 第一个抽签者将抽中 <strong style='color:#d9534f'>B组</strong>！";
+                } else {
+                    statusHint.innerHTML += "<br>🎲 当前抽签将获得 <strong style='color:#0275d8'>A组</strong>";
+                }
+            }
+            
+            // 如果抽签人数为0，清空历史显示（重置后友好）
+            if (current === 0) {
+                localHistory = [];
+                renderHistory();
+                lastResultSpan.textContent = '——';
+                resultMessage.innerHTML = '✨ 点击「开始抽签」第一个抽中 B 组 ✨';
+            }
+        }
+        
+        // 渲染历史记录列表 (左侧或底部)
+        function renderHistory() {
+            if (!historyList) return;
+            if (localHistory.length === 0) {
+                historyList.innerHTML = '<div class="history-empty">暂无抽签记录，点击抽签开始</div>';
+                return;
+            }
+            historyList.innerHTML = localHistory.map(item => {
+                const groupClass = item.group === 'B' ? 'badge-b' : 'badge-a';
+                return `<div class="history-item">
+                            <span class="history-index">#${item.index}</span>
+                            <span class="${groupClass}">${item.group}组</span>
+                         </div>`;
+            }).join('');
+        }
+        
+        // 添加一条历史记录 (本地)
+        function addHistoryRecord(index, group) {
+            localHistory.push({ index, group });
+            renderHistory();
+            lastResultSpan.textContent = `${group}组`;
+            // 滚动到最新记录
+            if (historyList.lastChild) {
+                historyList.lastChild.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }
+        }
+        
+        // 显示临时提示消息（抽签结果浮动提示）
+        function showToast(msg, isError = false) {
+            resultMessage.innerHTML = msg;
+            resultMessage.style.color = isError ? '#dc3545' : '#28a745';
+            setTimeout(() => {
+                if (!isError) resultMessage.style.color = '';
+                else resultMessage.style.color = '';
+            }, 2500);
+        }
+        
+        // 核心抽签逻辑 (使用事务保证原子性，多人并发安全)
+        async function performDraw() {
+            // 防止快速连点
+            if (drawBtn.disabled) return;
+            drawBtn.disabled = true;
+            drawBtn.textContent = "抽签中...";
+            
+            try {
+                await runTransaction(db, async (transaction) => {
+                    const docSnap = await transaction.get(configRef);
+                    if (!docSnap.exists()) {
+                        throw new Error("配置文档不存在，请先点击「重置抽签」初始化数据。");
+                    }
+                    const data = docSnap.data();
+                    let current = data.current ?? 0;
+                    let groupA = data['group A'] ?? (data.groupA ?? 12);
+                    const total = data.total ?? 13;
+                    
+                    // 验证抽签是否已结束
+                    if (current >= total) {
+                        throw new Error("抽签已经全部完成，无法继续抽签。");
+                    }
+                    
+                    let resultGroup = null;
+                    let newCurrent = current;
+                    let newGroupA = groupA;
+                    
+                    // 规则：第一个抽签的人 (current === 0) 强制抽中 B 组
+                    if (current === 0) {
+                        // 第一个人抽中 B
+                        resultGroup = "B";
+                        newCurrent = current + 1;
+                        // B组不消耗 group A 名额
+                        newGroupA = groupA;   // 保持不变 (初始应为12)
+                    } else {
+                        // 非第一次抽签，必须抽中 A 组 (前提还有剩余A名额)
+                        if (groupA <= 0) {
+                            throw new Error("数据异常: 剩余A组名额为0但抽签未完成，请重置抽签。");
+                        }
+                        resultGroup = "A";
+                        newCurrent = current + 1;
+                        newGroupA = groupA - 1;
+                    }
+                    
+                    // 额外校验：如果抽中B时，但current并不是0(逻辑防御)
+                    if (resultGroup === "B" && current !== 0) {
+                        throw new Error("系统错误：非首次抽签却抽中B组，请联系管理员重置。");
+                    }
+                    
+                    // 更新 Firestore 字段
+                    transaction.update(configRef, {
+                        current: newCurrent,
+                        'group A': newGroupA,
+                        lastUpdate: new Date()   // 可选，便于排查
+                    });
+                    
+                    // 根据抽签结果，在事务成功后返回信息，用于更新前端历史
+                    return { resultGroup, newIndex: newCurrent, currentBefore: current };
+                }).then(({ resultGroup, newIndex, currentBefore }) => {
+                    // 事务成功，更新UI与本地历史
+                    const drawNumber = newIndex; // 本次抽签是第几个 (1-based)
+                    addHistoryRecord(drawNumber, resultGroup);
+                    showToast(`🎉 抽签结果：${resultGroup} 组！ (第${drawNumber}/13人)`, false);
+                    // 额外触发一次播放轻柔的提示音(可选，无伤大雅)
+                    // 注意: 由于监听 onSnapshot 会再次更新UI，避免重复提示
+                }).catch((err) => {
+                    console.error("抽签事务失败:", err);
+                    let errorMsg = err.message;
+                    if (errorMsg.includes("文档不存在")) errorMsg = "配置未初始化，请点击「重置抽签」";
+                    else if (errorMsg.includes("already")) errorMsg = "抽签冲突，请稍后重试";
+                    showToast(`❌ 抽签失败: ${errorMsg}`, true);
+                });
+            } catch (err) {
+                console.error("抽签外层错误:", err);
+                showToast(`发生错误: ${err.message}`, true);
+            } finally {
+                // 恢复按钮状态，但监听函数可能再次根据 snapshot 禁用按钮，所以这里确保按钮恢复可用 (如果抽签未结束)
+                // 延迟一小段时间后根据实际状态更新，防止闪烁
+                setTimeout(() => {
+                    if (drawBtn && !drawBtn.disabled) {
+                        drawBtn.disabled = false;
+                        drawBtn.textContent = "🎲 开始抽签";
+                    } else if (drawBtn.disabled === false) {
+                        drawBtn.textContent = "🎲 开始抽签";
+                    }
+                }, 300);
+            }
+        }
+        
+        // 重置抽签功能 (管理员操作，需要二次确认，清空所有状态)
+        async function resetLottery() {
+            const confirmReset = confirm("⚠️ 重置抽签将会清除所有抽签记录，\n抽签人数归零，A组剩余名额恢复为12，\n第一个抽签者将重新获得B组。\n确定要重置吗？");
+            if (!confirmReset) return;
+            
+            // 重置时禁用按钮短暂避免并发
+            resetBtn.disabled = true;
+            drawBtn.disabled = true;
+            resetBtn.textContent = "重置中...";
+            
+            try {
+                // 使用 setDoc 强制重置文档或者更新字段 (如果文档不存在则创建)
+                await setDoc(configRef, {
+                    current: 0,
+                    total: 13,
+                    'group A': 12,
+                    lastReset: new Date()
+                }, { merge: true }); // merge 保证不丢失 total 等字段
+                
+                // 清空本地历史记录
+                localHistory = [];
+                renderHistory();
+                lastResultSpan.textContent = '——';
+                resultMessage.innerHTML = '✅ 抽签已重置，第一个抽签者将获得 B 组！';
+                showToast("抽签数据重置成功，可重新开始", false);
+                // UI会通过监听器自动更新current,groupA等
+            } catch (err) {
+                console.error("重置失败:", err);
+                showToast(`重置失败: ${err.message}`, true);
+            } finally {
+                resetBtn.disabled = false;
+                resetBtn.textContent = "🔄 重置抽签";
+                // 监听器会重新启用 drawBtn 如果未完成
+            }
+        }
+        
+        // 监听 Firestore 实时变化 (多人同步)
+        function subscribeToConfig() {
+            onSnapshot(configRef, 
+                (docSnap) => {
+                    if (docSnap.exists()) {
+                        const data = docSnap.data();
+                        updateUI(data);
+                        // 额外检查：如果 current 归零，清空历史，保证重置后干净
+                        if (data.current === 0 && localHistory.length > 0) {
+                            localHistory = [];
+                            renderHistory();
+                            lastResultSpan.textContent = '——';
+                            resultMessage.innerHTML = '✨ 抽签已重置，等待第一个抽签者 ✨';
+                        }
+                        // 如果抽签完成并且历史记录数量与current不符，不需要补全历史，历史属于本地设备展示用，
+                        // 但是为了用户体验，若当前抽签人数大于本地历史记录条数，我们无法复原历史 (因为不知道每次是A还是B)
+                        // 但我们可以友好提示历史不完整（由于新设备或刷新导致），不做强制同步，但核心抽签状态正常。
+                        const currentFromDb = data.current ?? 0;
+                        if (currentFromDb > 0 && localHistory.length === 0 && currentFromDb > 0) {
+                            // 页面初次加载时，展示提示：已有抽签进度，但无法展示完整历史（不影响使用）
+                            historyList.innerHTML = `<div class="history-empty">⚡ 已有 ${currentFromDb} 人完成抽签，刷新或新设备无法展示历史明细，但剩余名额准确。</div>`;
+                            lastResultSpan.textContent = '请抽签';
+                        } else if (currentFromDb > 0 && localHistory.length !== currentFromDb && localHistory.length > 0) {
+                            // 软提醒：本机历史记录与云端人数不同，可能是多人抽签导致，但不影响业务
+                            // 不做强制修改，防止覆盖用户记忆
+                        }
+                    } else {
+                        // 文档不存在，显示初始化提示
+                        statusHint.textContent = "❌ 未检测到抽签配置文档，请点击「重置抽签」创建配置。";
+                        drawBtn.disabled = true;
+                        currentCountSpan.textContent = '0';
+                        remainingASpan.textContent = '?';
+                    }
+                },
+                (error) => {
+                    console.error("监听失败:", error);
+                    statusHint.textContent = "⚠️ 实时连接错误，请检查网络或 Firebase 安全规则。";
+                }
+            );
+        }
+        
+        // 校验firebase配置是否有效 (简单提示)
+        function validateConfig() {
+            if (firebaseConfig.apiKey === "YOUR_API_KEY" || firebaseConfig.projectId === "YOUR_PROJECT_ID") {
+                const warnDiv = document.createElement('div');
+                warnDiv.style.backgroundColor = '#fff3cd';
+                warnDiv.style.color = '#856404';
+                warnDiv.style.padding = '12px';
+                warnDiv.style.borderRadius = '8px';
+                warnDiv.style.marginBottom = '16px';
+                warnDiv.style.fontSize = '14px';
+                warnDiv.innerHTML = '⚠️ 请先在代码中填写您的 Firebase 配置 (apiKey, projectId 等) 才能正常使用抽签功能。详见页面顶部注释。';
+                document.querySelector('.container').prepend(warnDiv);
+                drawBtn.disabled = true;
+                resetBtn.disabled = true;
+                statusHint.innerHTML = '⛔ 未配置 Firebase，请编辑 HTML 文件中的 firebaseConfig 对象。';
+                return false;
+            }
+            return true;
+        }
+        
+        // 绑定事件 & 启动监听
+        function init() {
+            if (!validateConfig()) return;
+            drawBtn.addEventListener('click', performDraw);
+            resetBtn.addEventListener('click', resetLottery);
+            subscribeToConfig();
+            // 初始按钮文案
+            drawBtn.textContent = "🎲 开始抽签";
+        }
+        
+        // 启动所有
+        init();
+    </script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: system-ui, 'Segoe UI', 'PingFang SC', Roboto, 'Helvetica Neue', sans-serif;
+        }
+        body {
+            background: linear-gradient(145deg, #f0f7ff 0%, #e9eefa 100%);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+        .container {
+            max-width: 700px;
+            width: 100%;
+            background: rgba(255,255,255,0.95);
+            backdrop-filter: blur(2px);
+            border-radius: 48px;
+            box-shadow: 0 25px 45px -12px rgba(0,0,0,0.25), 0 2px 8px rgba(0,0,0,0.05);
+            overflow: hidden;
+            transition: all 0.2s ease;
+        }
+        .header {
+            background: #1a2c3e;
+            padding: 28px 24px;
+            text-align: center;
+            color: white;
+        }
+        .header h1 {
+            font-size: 1.9rem;
+            letter-spacing: -0.5px;
+            font-weight: 700;
+            margin-bottom: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+        }
+        .header h1 span {
+            background: #ffc107;
+            font-size: 1.2rem;
+            padding: 4px 12px;
+            border-radius: 60px;
+            color: #2d3748;
+        }
+        .header p {
+            opacity: 0.85;
+            font-size: 0.9rem;
+        }
+        .stats-panel {
+            display: flex;
+            justify-content: space-between;
+            gap: 16px;
+            padding: 28px 24px 20px;
+            background: white;
+            border-bottom: 1px solid #eef2f6;
+            flex-wrap: wrap;
+        }
+        .stat-card {
+            flex: 1;
+            background: #f8fafd;
+            border-radius: 32px;
+            padding: 12px 8px;
+            text-align: center;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.02);
+            transition: all 0.2s;
+        }
+        .stat-card .label {
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            font-weight: 600;
+            color: #5b6e8c;
+            letter-spacing: 0.5px;
+        }
+        .stat-card .value {
+            font-size: 2.4rem;
+            font-weight: 800;
+            color: #1e2f3f;
+            line-height: 1.2;
+        }
+        .badge-group {
+            background: #eef2ff;
+            border-radius: 80px;
+            padding: 6px 12px;
+            font-size: 0.8rem;
+            font-weight: 500;
+            color: #2c3e66;
+        }
+        .action-area {
+            padding: 16px 24px 24px;
+            text-align: center;
+        }
+        .draw-btn {
+            background: #2c7da0;
+            border: none;
+            width: 80%;
+            padding: 18px 0;
+            font-size: 1.8rem;
+            font-weight: bold;
+            border-radius: 60px;
+            color: white;
+            cursor: pointer;
+            transition: 0.2s;
+            box-shadow: 0 8px 18px rgba(44,125,160,0.3);
+            margin-bottom: 20px;
+            letter-spacing: 2px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+        .draw-btn:active { transform: scale(0.97); }
+        .draw-btn:disabled {
+            background: #b0c4d9;
+            cursor: not-allowed;
+            box-shadow: none;
+            transform: none;
+        }
+        .reset-btn {
+            background: #e9ecef;
+            border: 1px solid #cddae9;
+            padding: 10px 24px;
+            border-radius: 40px;
+            font-size: 0.9rem;
+            font-weight: 500;
+            color: #4a627a;
+            cursor: pointer;
+            transition: 0.2s;
+            margin-left: 12px;
+        }
+        .reset-btn:active { background: #d4dfec; }
+        .result-card {
+            background: #fef9e6;
+            border-radius: 36px;
+            padding: 20px;
+            margin: 8px 24px 20px;
+            text-align: center;
+            border-left: 6px solid #ffb74d;
+        }
+        .result-label {
+            font-size: 0.8rem;
+            font-weight: 600;
+            color: #b9770e;
+            text-transform: uppercase;
+        }
+        .last-result {
+            font-size: 3rem;
+            font-weight: 800;
+            letter-spacing: 4px;
+            margin: 8px 0;
+        }
+        .last-result span {
+            background: #ffe0a3;
+            padding: 0 16px;
+            border-radius: 60px;
+            display: inline-block;
+        }
+        .history-box {
+            background: #f2f5f9;
+            margin: 0 24px 28px 24px;
+            border-radius: 28px;
+            padding: 16px;
+            max-height: 260px;
+            overflow-y: auto;
+        }
+        .history-title {
+            font-weight: 600;
+            font-size: 0.85rem;
+            color: #4b5e7a;
+            margin-bottom: 12px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            border-bottom: 1px dashed #ccd7e6;
+            padding-bottom: 8px;
+        }
+        .history-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+        }
+        .history-item {
+            background: white;
+            border-radius: 40px;
+            padding: 6px 14px;
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            box-shadow: 0 1px 2px rgba(0,0,0,0.05);
+            font-size: 0.85rem;
+        }
+        .history-index {
+            font-weight: 600;
+            color: #2c3e4e;
+        }
+        .badge-b {
+            background: #d9534f;
+            color: white;
+            padding: 2px 10px;
+            border-radius: 30px;
+            font-size: 0.7rem;
+            font-weight: bold;
+        }
+        .badge-a {
+            background: #5bc0de;
+            color: white;
+            padding: 2px 10px;
+            border-radius: 30px;
+            font-size: 0.7rem;
+            font-weight: bold;
+        }
+        .history-empty {
+            color: #8c9bb0;
+            font-size: 0.8rem;
+            text-align: center;
+            width: 100%;
+            padding: 16px 0;
+        }
+        .status-hint {
+            background: #eaf4ff;
+            margin: 0 24px 18px;
+            padding: 12px 16px;
+            border-radius: 20px;
+            font-size: 0.8rem;
+            color: #2c6079;
+            text-align: center;
+        }
+        footer {
+            text-align: center;
+            font-size: 0.7rem;
+            color: #8ba0b8;
+            padding: 18px 16px 24px;
+            border-top: 1px solid #e6edf4;
+        }
+        @media (max-width: 520px) {
+            .stat-card .value { font-size: 1.8rem; }
+            .draw-btn { width: 100%; font-size: 1.4rem; }
+            .last-result { font-size: 2.2rem; }
+            .container { border-radius: 32px; }
+        }
+        button {
+            background: none;
+            border: none;
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="header">
+        <h1>🎴 荣誉抽签 · 天命<span>13人</span></h1>
+        <p>第一位抽签者必定为 B 组 · 其余皆为 A 组</p>
+    </div>
+    
+    <div class="stats-panel">
+        <div class="stat-card"><div class="label">已抽人数</div><div class="value" id="currentCount">0</div></div>
+        <div class="stat-card"><div class="label">总人数</div><div class="value" id="total">13</div></div>
+        <div class="stat-card"><div class="label">剩余A组名额</div><div class="value" id="remainingA">12</div></div>
+    </div>
+    
+    <div class="status-hint" id="statusHint">加载抽签数据中...</div>
+    
+    <div class="result-card">
+        <div class="result-label">🎲 本次抽签结果</div>
+        <div class="last-result"><span id="lastResult">——</span></div>
+        <div id="resultMessage" style="font-size:0.85rem; margin-top:8px; min-height: 2rem;">✨ 点击抽签开启</div>
+    </div>
+    
+    <div class="action-area">
+        <button class="draw-btn" id="drawBtn">🎲 加载中...</button>
+        <button class="reset-btn" id="resetBtn">🔄 重置抽签</button>
+    </div>
+    
+    <div class="history-box">
+        <div class="history-title">📋 抽签顺序记录</div>
+        <div class="history-list" id="historyList">
+            <div class="history-empty">暂无记录，点击抽签</div>
+        </div>
+    </div>
+    <footer>
+        🔥 数据实时云端同步 · 多人公平抽签 · 事务防冲突
+    </footer>
+</div>
+</body>
+</html>
